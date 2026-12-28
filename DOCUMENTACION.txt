@@ -1,0 +1,351 @@
+CLOUDSTOCK
+Sistema de Gestión de Inventario y Pedidos
+Documentación de lo realizado y cómo funciona
+Fecha: 28 de diciembre de 2026
+
+
+1. QUÉ SE REALIZÓ
+================
+
+Se construyó desde cero el proyecto CloudStock en D:\CloudStock.
+
+El requerimiento pedía una API REST en Java 21 / Spring Boot 3.x para
+productos, clientes y pedidos, con JWT, PostgreSQL, Maven, Swagger y
+pruebas. También incluía un reto senior de microservicios. Se implementó
+ese reto completo:
+
+- Arquitectura de microservicios
+- Spring Cloud Gateway como punto de entrada
+- Apache Kafka para eventos
+- Docker Compose para levantar todo el stack
+- Resilience4j para tolerancia a fallos
+- Testcontainers para pruebas de integración con PostgreSQL
+
+Tecnologías usadas:
+
+- Java 21
+- Spring Boot 3.5.16
+- Spring Cloud 2025.0.3
+- Spring Data JPA / Hibernate
+- Spring Security + JWT
+- PostgreSQL 16
+- Apache Kafka 3.9
+- Maven
+- JUnit 5 + Mockito
+- Swagger / OpenAPI
+- Docker Compose
+
+
+2. ESTRUCTURA DEL PROYECTO
+==========================
+
+CloudStock/
+  pom.xml                  Proyecto Maven padre
+  docker-compose.yml       Orquestación de contenedores
+  README.md                Guía rápida
+  DOCUMENTACION.txt        Este archivo
+  QUE_SUBIR_A_GIT.txt      Qué archivos versionar
+  .gitignore
+  .dockerignore
+  docker/postgres/init.sql Crea las 4 bases de datos
+  common/                  Eventos Kafka y utilidades JWT
+  api-gateway/             Entrada única de la API
+  auth-service/            Autenticación
+  product-service/         Productos
+  inventory-service/       Inventario
+  order-service/           Clientes y pedidos
+
+Cada microservicio sigue capas:
+Controller -> Service -> Repository
+
+
+3. CÓMO FUNCIONA LA ARQUITECTURA
+================================
+
+El cliente no llama directo a cada servicio. Llama al Gateway.
+
+  Cliente
+    -> API Gateway (puerto interno 8080, publicado en 18080)
+         -> auth-service        puerto 8081
+         -> product-service     puerto 8082
+         -> inventory-service   puerto 8083
+         -> order-service       puerto 8084
+
+Nota: en este equipo el puerto 8080 ya estaba ocupado, por eso Docker
+publica el Gateway en http://localhost:18080. Dentro de los contenedores
+el Gateway sigue escuchando en 8080.
+
+Cada servicio tiene su propia base PostgreSQL:
+
+  auth_db        usuarios y roles
+  product_db     catálogo de productos
+  inventory_db   existencias y reservas
+  order_db       clientes y pedidos
+
+Kafka comunica eventos entre servicios:
+
+  cloudstock.product.created
+  cloudstock.product.updated
+  cloudstock.product.deleted
+  cloudstock.order.confirmed
+  cloudstock.inventory.reserved
+  cloudstock.inventory.rejected
+
+
+4. SEGURIDAD
+============
+
+La autenticación es JWT.
+
+1. El usuario envía usuario y contraseña a POST /api/auth/login
+2. auth-service valida credenciales con BCrypt
+3. Devuelve un token JWT con usuario, id y rol
+4. El Gateway exige el token en todos los endpoints, excepto login,
+   health y Swagger
+5. Cada microservicio también valida el JWT por su cuenta
+
+Roles:
+
+  ADMIN  puede crear, actualizar y eliminar productos y clientes
+  USER   puede consultar productos, crear pedidos y ver historial
+
+Usuarios de prueba creados al arrancar:
+
+  admin / Admin123!   rol ADMIN
+  user  / User123!    rol USER
+
+Ejemplo de login:
+
+  POST http://localhost:18080/api/auth/login
+  Content-Type: application/json
+
+  {
+    "username": "admin",
+    "password": "Admin123!"
+  }
+
+Luego se usa:
+
+  Authorization: Bearer <token>
+
+
+5. PRODUCTOS
+============
+
+Endpoints:
+
+  POST   /api/productos         crear          ADMIN
+  GET    /api/productos         listar         ADMIN, USER
+  GET    /api/productos/{id}    consultar      ADMIN, USER
+  PUT    /api/productos/{id}    actualizar     ADMIN
+  DELETE /api/productos/{id}    eliminar       ADMIN
+
+Reglas:
+
+- El precio no puede ser negativo
+- El SKU no puede repetirse
+- El listado usa paginación
+- Al crear un producto se inicializa su inventario
+- product-service consulta el stock a inventory-service
+- Si inventario no responde, Resilience4j aplica reintento y circuit breaker
+
+Ejemplo para crear producto:
+
+  {
+    "sku": "SKU-100",
+    "nombre": "Hub USB",
+    "descripcion": "Hub 4 puertos",
+    "precio": 45900,
+    "stockInicial": 12
+  }
+
+Datos iniciales:
+
+  SKU-001  Teclado mecánico     stock 50
+  SKU-002  Mouse inalámbrico    stock 30
+  SKU-003  Monitor 27           stock 20
+
+
+6. CLIENTES
+===========
+
+Los clientes viven en order-service.
+
+Endpoints:
+
+  POST /api/clientes            registrar      ADMIN
+  GET  /api/clientes            listar         ADMIN, USER
+  GET  /api/clientes/{id}       consultar      ADMIN, USER
+  PUT  /api/clientes/{id}       actualizar     ADMIN
+  GET  /api/clientes/{id}/pedidos   historial  ADMIN, USER
+
+Regla:
+
+- No se permiten correos electrónicos duplicados
+
+Clientes iniciales:
+
+  1  Ana Pérez      ana.perez@example.com
+  2  Carlos Gómez   carlos.gomez@example.com
+
+
+7. PEDIDOS
+==========
+
+Endpoints:
+
+  POST /api/pedidos       crear       ADMIN, USER
+  GET  /api/pedidos/{id}  consultar   ADMIN, USER
+
+Flujo al crear un pedido:
+
+  1. Valida que el cliente exista
+  2. Consulta cada producto en product-service
+  3. Rechaza cantidades mayores al inventario disponible
+  4. Calcula el total automáticamente
+  5. Guarda el pedido como CONFIRMADO
+  6. Pide a inventory-service reservar y descontar stock
+  7. Si la reserva falla, elimina el pedido y, si ya había reserva,
+     libera el inventario
+  8. Publica el evento OrderConfirmed en Kafka
+
+Ejemplo:
+
+  {
+    "clienteId": 1,
+    "items": [
+      { "productoId": 1, "cantidad": 2 },
+      { "productoId": 2, "cantidad": 1 }
+    ]
+  }
+
+
+8. INVENTARIO Y CONCURRENCIA
+============================
+
+El inventario no se descuenta con una lectura y luego una escritura
+separadas. Se usa una actualización condicional:
+
+  UPDATE inventory
+     SET quantity = quantity - :cantidad
+   WHERE product_id = :producto
+     AND quantity >= :cantidad
+
+Si esa actualización no modifica filas, no hay stock suficiente y se
+responde conflicto.
+
+Además:
+
+- Cada pedido tiene una reserva única por orderId
+- Si llega dos veces la misma reserva, no se descuenta otra vez
+- Toda la reserva ocurre dentro de una transacción
+- Hay una prueba de concurrencia con 20 hilos sobre 10 unidades:
+  solo 10 reservas tienen éxito y el stock queda en 0
+
+
+9. MANEJO DE ERRORES
+====================
+
+Cada servicio tiene @RestControllerAdvice.
+
+Códigos habituales:
+
+  400  solicitud inválida o validaciones de campos
+  401  no autenticado o token inválido
+  403  autenticado, pero sin permiso
+  404  recurso no encontrado
+  409  conflicto, por ejemplo inventario insuficiente en la reserva
+  422  regla de negocio, por ejemplo correo duplicado o stock insuficiente
+       detectado al armar el pedido
+  503  servicio remoto no disponible
+
+
+10. TOLERANCIA A FALLOS
+=======================
+
+Resilience4j se usa en:
+
+- product-service al llamar a inventory-service
+- order-service al llamar a product-service e inventory-service
+- api-gateway con circuit breaker por ruta
+
+Si un servicio cae, el Gateway puede responder 503 mediante fallback.
+
+
+11. CÓMO EJECUTAR
+=================
+
+Requisitos:
+
+- Java 21
+- Maven 3.9+
+- Docker y Docker Compose
+
+Levantar todo:
+
+  docker compose up --build
+
+La API queda en:
+
+  http://localhost:18080
+
+Swagger:
+
+  http://localhost:8081/swagger-ui.html   auth
+  http://localhost:8082/swagger-ui.html   productos
+  http://localhost:8083/swagger-ui.html   inventario
+  http://localhost:8084/swagger-ui.html   pedidos
+
+Pruebas:
+
+  mvn test
+
+Ejecución local de servicios, con PostgreSQL y Kafka en Docker:
+
+  docker compose up postgres kafka
+  mvn -pl auth-service spring-boot:run
+  mvn -pl inventory-service spring-boot:run
+  mvn -pl product-service spring-boot:run
+  mvn -pl order-service spring-boot:run
+  mvn -pl api-gateway spring-boot:run
+
+En local, el Gateway queda en http://localhost:8080.
+
+
+12. QUÉ SE VERIFICÓ
+===================
+
+Pruebas automáticas:
+
+- JWT
+- Login
+- Seguridad de productos
+- Cálculo de total de pedidos
+- Correo duplicado
+- Concurrencia de inventario
+- Integración con PostgreSQL usando Testcontainers
+
+Prueba manual contra Docker:
+
+- Login admin correcto
+- Listado de productos con stock
+- Pedido con 2 teclados y 1 mouse, total 459700.00
+- Inventario del producto 1 bajó de 50 a 48
+- Consulta de pedido e historial del cliente
+- Sin token: 401
+- Usuario USER creando producto: 403
+- Precio negativo: 400
+- Cantidad mayor al inventario: 422
+- Correo duplicado: 422
+- Producto nuevo con inventario inicial 12
+
+
+13. OBSERVACIONES
+=================
+
+- El primer docker compose falló porque el puerto 8080 estaba ocupado.
+  Por eso el Gateway se publicó en 18080.
+- Las contraseñas de prueba y el secreto JWT están pensados para
+  desarrollo local. En un entorno real deben ir en variables de entorno
+  o en un gestor de secretos.
+- Hibernate crea o actualiza las tablas al arrancar (ddl-auto: update).

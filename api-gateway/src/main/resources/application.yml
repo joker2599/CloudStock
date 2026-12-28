@@ -1,0 +1,92 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: api-gateway
+  cloud:
+    gateway:
+      server:
+        webflux:
+          default-filters:
+            - DedupeResponseHeader=Access-Control-Allow-Origin Access-Control-Allow-Credentials, RETAIN_FIRST
+          routes:
+            - id: auth-service
+              uri: ${AUTH_URI:http://localhost:8081}
+              predicates:
+                - Path=/api/auth/**
+              filters:
+                - name: CircuitBreaker
+                  args:
+                    name: authCircuit
+                    fallbackUri: forward:/fallback/auth
+            - id: product-service
+              uri: ${PRODUCT_URI:http://localhost:8082}
+              predicates:
+                - Path=/api/productos/**
+              filters:
+                - name: CircuitBreaker
+                  args:
+                    name: productCircuit
+                    fallbackUri: forward:/fallback/products
+            - id: inventory-service
+              uri: ${INVENTORY_URI:http://localhost:8083}
+              predicates:
+                - Path=/api/inventario/**
+              filters:
+                - name: CircuitBreaker
+                  args:
+                    name: inventoryCircuit
+                    fallbackUri: forward:/fallback/inventory
+            - id: order-service
+              uri: ${ORDER_URI:http://localhost:8084}
+              predicates:
+                - Path=/api/pedidos/**,/api/clientes/**
+              filters:
+                - name: CircuitBreaker
+                  args:
+                    name: orderCircuit
+                    fallbackUri: forward:/fallback/orders
+            - id: product-docs
+              uri: ${PRODUCT_URI:http://localhost:8082}
+              predicates:
+                - Path=/docs/productos/**
+              filters:
+                - RewritePath=/docs/productos/(?<segment>.*), /$\{segment}
+            - id: order-docs
+              uri: ${ORDER_URI:http://localhost:8084}
+              predicates:
+                - Path=/docs/pedidos/**
+              filters:
+                - RewritePath=/docs/pedidos/(?<segment>.*), /$\{segment}
+
+cloudstock:
+  jwt:
+    secret: ${JWT_SECRET:cloudstock-super-secret-key-32b!}
+
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        slidingWindowSize: 10
+        failureRateThreshold: 50
+        waitDurationInOpenState: 10s
+    instances:
+      authCircuit:
+        baseConfig: default
+      productCircuit:
+        baseConfig: default
+      inventoryCircuit:
+        baseConfig: default
+      orderCircuit:
+        baseConfig: default
+  timelimiter:
+    configs:
+      default:
+        timeoutDuration: 5s
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,gateway
